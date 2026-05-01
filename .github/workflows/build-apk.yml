@@ -1,0 +1,50 @@
+name: Build APK
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Generate placeholder icons and banner
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq imagemagick
+          mkdir -p app/src/main/res/drawable app/src/main/res/mipmap-xxxhdpi
+          convert -size 320x180 xc:'#1a73e8' -fill white -gravity center \
+            -pointsize 36 -annotate 0 'Wonderla' \
+            app/src/main/res/drawable/banner.png
+          convert -size 192x192 xc:'#1a73e8' -fill white -gravity center \
+            -pointsize 120 -annotate 0 'W' \
+            app/src/main/res/mipmap-xxxhdpi/ic_launcher.png
+          cp app/src/main/res/mipmap-xxxhdpi/ic_launcher.png \
+            app/src/main/res/mipmap-xxxhdpi/ic_launcher_round.png
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v3
+        with:
+          gradle-version: '8.7'
+
+      - name: Build debug APK
+        run: gradle assembleDebug --no-daemon
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: WonderlaDashboard-debug
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
