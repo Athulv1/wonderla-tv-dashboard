@@ -9,6 +9,8 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.Process
+import android.view.Gravity
 import android.view.KeyEvent
 import android.view.View
 import android.view.WindowInsets
@@ -19,11 +21,16 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.FrameLayout
+import android.widget.ScrollView
 import android.widget.TextView
+import java.io.File
+import java.io.PrintWriter
+import java.io.StringWriter
 
 class MainActivity : Activity() {
 
-    private lateinit var webView: WebView
+    private var webView: WebView? = null
+    private lateinit var rootContainer: FrameLayout
     private lateinit var statusView: TextView
     private val mainHandler = Handler(Looper.getMainLooper())
     private var lastErrorAt = 0L
@@ -31,14 +38,48 @@ class MainActivity : Activity() {
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        installCrashHandler()
 
-        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        applyImmersive()
+        try {
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            applyImmersive()
+            buildBaseUi()
 
-        val container = FrameLayout(this)
-        container.setBackgroundColor(0xFF000000.toInt())
+            val previousCrash = readAndClearCrashLog()
+            if (previousCrash != null) {
+                showCrashScreen(previousCrash)
+                return
+            }
 
-        webView = WebView(this).apply {
+            createAndLoadWebView()
+        } catch (t: Throwable) {
+            showFatalScreen("onCreate failed", t)
+        }
+    }
+
+    private fun buildBaseUi() {
+        rootContainer = FrameLayout(this).apply {
+            setBackgroundColor(0xFF000000.toInt())
+        }
+        statusView = TextView(this).apply {
+            text = "Starting Wonderla Dashboard…"
+            setTextColor(0xFFFFFFFF.toInt())
+            textSize = 24f
+            gravity = Gravity.CENTER
+            setPadding(64, 64, 64, 64)
+        }
+        rootContainer.addView(
+            statusView,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        )
+        setContentView(rootContainer)
+    }
+
+    private fun createAndLoadWebView() {
+        val wv = WebView(this).apply {
             setBackgroundColor(0xFF000000.toInt())
             settings.apply {
                 javaScriptEnabled = true
@@ -55,40 +96,26 @@ class MainActivity : Activity() {
             isFocusable = true
             isFocusableInTouchMode = true
         }
-
-        statusView = TextView(this).apply {
-            text = "Connecting to dashboard…"
-            setTextColor(0xFFFFFFFF.toInt())
-            textSize = 22f
-            setPadding(48, 48, 48, 48)
-            visibility = View.VISIBLE
-        }
-
-        container.addView(
-            webView,
+        webView = wv
+        rootContainer.addView(
+            wv,
+            0,
             FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT
             )
         )
-        container.addView(
-            statusView,
-            FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                FrameLayout.LayoutParams.WRAP_CONTENT
-            )
-        )
-        setContentView(container)
-
         loadDashboard()
     }
 
     private fun loadDashboard() {
         if (hasNetwork()) {
-            statusView.text = "Loading $DASHBOARD_URL …"
-            webView.loadUrl(DASHBOARD_URL)
+            statusView.text = "Loading…\n$DASHBOARD_URL"
+            statusView.visibility = View.VISIBLE
+            webView?.loadUrl(DASHBOARD_URL)
         } else {
-            statusView.text = "Waiting for network…"
+            statusView.text = "Waiting for Wi-Fi…"
+            statusView.visibility = View.VISIBLE
             mainHandler.postDelayed({ loadDashboard() }, RETRY_MS)
         }
     }
@@ -115,14 +142,14 @@ class MainActivity : Activity() {
             request: WebResourceRequest?,
             error: WebResourceError?
         ) {
-            // Only react to main-frame errors.
             if (request?.isForMainFrame != true) return
             val now = System.currentTimeMillis()
             if (now - lastErrorAt < RETRY_MS) return
             lastErrorAt = now
             statusView.visibility = View.VISIBLE
-            statusView.text = "Connection lost — retrying…"
-            mainHandler.postDelayed({ webView.loadUrl(DASHBOARD_URL) }, RETRY_MS)
+            statusView.text =
+                "Cannot reach\n$DASHBOARD_URL\n(${error?.description ?: "no response"})\n\nRetrying in 5s…"
+            mainHandler.postDelayed({ webView?.loadUrl(DASHBOARD_URL) }, RETRY_MS)
         }
     }
 
@@ -145,17 +172,74 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun installCrashHandler() {
+        val previous = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+            runCatching {
+                val sw = StringWriter()
+                throwable.printStackTrace(PrintWriter(sw))
+                File(filesDir, CRASH_FILE).writeText(
+                    "Time: ${java.util.Date()}\nThread: ${thread.name}\nAndroid: ${Build.VERSION.SDK_INT} (${Build.VERSION.RELEASE})\nDevice: ${Build.MANUFACTURER} ${Build.MODEL}\n\n$sw"
+                )
+            }
+            previous?.uncaughtException(thread, throwable)
+            Process.killProcess(Process.myPid())
+        }
+    }
+
+    private fun readAndClearCrashLog(): String? {
+        val file = File(filesDir, CRASH_FILE)
+        if (!file.exists()) return null
+        val content = runCatching { file.readText() }.getOrNull()
+        runCatching { file.delete() }
+        return content
+    }
+
+    private fun showCrashScreen(crash: String) {
+        val tv = TextView(this).apply {
+            text = "PREVIOUS LAUNCH CRASHED\n\n$crash\n\nTap anywhere to retry."
+            setTextColor(0xFFFFFFFF.toInt())
+            textSize = 13f
+            setPadding(32, 32, 32, 32)
+            setTextIsSelectable(true)
+        }
+        val scroll = ScrollView(this).apply {
+            setBackgroundColor(0xFF8B0000.toInt())
+            addView(tv)
+            setOnClickListener { recreate() }
+        }
+        tv.setOnClickListener { recreate() }
+        rootContainer.removeAllViews()
+        rootContainer.addView(
+            scroll,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        )
+    }
+
+    private fun showFatalScreen(label: String, t: Throwable) {
+        val sw = StringWriter()
+        t.printStackTrace(PrintWriter(sw))
+        statusView.text = "$label\n\n${t.javaClass.simpleName}: ${t.message}\n\n$sw"
+        statusView.textSize = 12f
+        statusView.gravity = Gravity.START
+        statusView.setTextIsSelectable(true)
+    }
+
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
-        // Allow remote MENU key to force a reload.
         if (keyCode == KeyEvent.KEYCODE_MENU) {
-            webView.loadUrl(DASHBOARD_URL)
+            webView?.loadUrl(DASHBOARD_URL)
             return true
         }
         return super.onKeyDown(keyCode, event)
     }
 
+    @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
-        if (webView.canGoBack()) webView.goBack() else super.onBackPressed()
+        val wv = webView
+        if (wv != null && wv.canGoBack()) wv.goBack() else super.onBackPressed()
     }
 
     override fun onDestroy() {
@@ -166,5 +250,6 @@ class MainActivity : Activity() {
     companion object {
         const val DASHBOARD_URL = "http://10.196.210.33:5000/"
         const val RETRY_MS = 5000L
+        const val CRASH_FILE = "last_crash.txt"
     }
 }
